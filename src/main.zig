@@ -385,6 +385,69 @@ const State = struct {
         try self.channel.flush();
     }
 
+    fn sendNotification(self: *State, method: []const u8, params: anytype) !void {
+        const format_options = std.json.StringifyOptions{
+            .emit_null_optional_fields = false,
+        };
+
+        const params_bytes = try std.json.stringifyAlloc(self.allocator, params, format_options);
+        defer self.allocator.free(params_bytes);
+
+        const notification = rpc.Notification{
+            .method = method,
+            .params = .{ .raw = params_bytes },
+        };
+
+        var counting = std.io.countingWriter(std.io.null_writer);
+        try std.json.stringify(notification, format_options, counting.writer());
+        const content_length = counting.bytes_written;
+
+        const writer = self.channel.writer();
+        try writer.print("Content-Length: {}\r\n\r\n", .{content_length});
+        try std.json.stringify(notification, format_options, writer);
+        try self.channel.flush();
+    }
+
+    pub fn publishDiagnostics(self: *State, document: *Workspace.Document) !void {
+        const parsed = try document.parseTree();
+        const source = document.source();
+
+        const diagnostics = try self.allocator.alloc(lsp.Diagnostic, parsed.diagnostics.len);
+        defer self.allocator.free(diagnostics);
+
+        for (parsed.diagnostics, diagnostics) |parse_diagnostic, *diagnostic| {
+            diagnostic.* = .{
+                .range = .{
+                    .start = parse_diagnostic.position(source),
+                    .end = util.positionFromUtf8(source, parse_diagnostic.span.end),
+                },
+                .message = parse_diagnostic.message,
+            };
+        }
+
+        try self.sendNotification("textDocument/publishDiagnostics", lsp.PublishDiagnosticsParams{
+            .uri = document.uri,
+            .version = document.version,
+            .diagnostics = diagnostics,
+        });
+    }
+
+    /// A failure to publish diagnostics must never take the server down.
+    fn publishDiagnosticsSafe(self: *State, document: *Workspace.Document) void {
+        self.publishDiagnostics(document) catch |err| {
+            std.log.warn("failed to publish diagnostics: {}", .{err});
+        };
+    }
+
+    fn clearDiagnostics(self: *State, uri: []const u8) void {
+        self.sendNotification("textDocument/publishDiagnostics", lsp.PublishDiagnosticsParams{
+            .uri = uri,
+            .diagnostics = &.{},
+        }) catch |err| {
+            std.log.warn("failed to clear diagnostics: {}", .{err});
+        };
+    }
+
     pub fn fail(
         self: *State,
         id: Request.Id,
@@ -519,6 +582,8 @@ pub const Dispatch = struct {
         const file = try state.workspace.getOrCreateDocument(document.versioned());
         try file.replaceAll(document.text);
 
+        state.publishDiagnosticsSafe(file);
+
         return;
     }
 
@@ -530,6 +595,7 @@ pub const Dispatch = struct {
         const params = try parseParams(DidCloseParams, state, request);
         defer params.deinit();
         std.log.debug("closed: {s}", .{params.value.textDocument.uri});
+        state.clearDiagnostics(params.value.textDocument.uri);
         return;
     }
 
@@ -546,6 +612,10 @@ pub const Dispatch = struct {
             params.value.textDocument.uri,
             if (params.value.text) |text| text.len else null,
         });
+
+        if (try state.workspace.getDocument(params.value.textDocument)) |file| {
+            state.publishDiagnosticsSafe(file);
+        }
 
         return;
     }
@@ -571,6 +641,8 @@ pub const Dispatch = struct {
         }
 
         file.version = params.value.textDocument.version;
+
+        state.publishDiagnosticsSafe(file);
     }
 
     pub const CompletionParams = struct {
@@ -780,7 +852,7 @@ pub const Dispatch = struct {
     pub fn @"textDocument/formatting"(state: *State, request: *Request) !void {
         const params = try parseParams(FormattingParams, state, request);
         defer params.deinit();
-        std.log.debug("format: {s} tabSize: {}", .{params.value.textDocument.uri, params.value.options.tabSize});
+        std.log.debug("format: {s} tabSize: {}", .{ params.value.textDocument.uri, params.value.options.tabSize });
 
         const document = try state.workspace.getOrLoadDocument(params.value.textDocument);
         const parsed = try document.parseTree();
@@ -792,7 +864,7 @@ pub const Dispatch = struct {
             parsed.tree,
             document.contents.items,
             buffer.writer(),
-            .{ 
+            .{
                 .ignored = parsed.ignored,
                 .tab_size = params.value.options.tabSize,
             },

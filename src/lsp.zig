@@ -168,3 +168,25 @@ pub const Location = struct {
     uri: []const u8,
     range: Range,
 };
+
+pub const Diagnostic = struct {
+    range: Range,
+    severity: DiagnosticSeverity = .@"error",
+    source: []const u8 = "glsl_analyzer",
+    message: []const u8,
+};
+
+pub const DiagnosticSeverity = enum(u8) {
+    pub const jsonStringify = util.JsonEnumAsIntMixin(@This()).jsonStringify;
+
+    @"error" = 1,
+    warning = 2,
+    information = 3,
+    hint = 4,
+};
+
+pub const PublishDiagnosticsParams = struct {
+    uri: []const u8,
+    version: ?i64 = null,
+    diagnostics: []const Diagnostic,
+};

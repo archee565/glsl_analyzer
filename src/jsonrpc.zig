@@ -74,3 +74,9 @@ pub const JsonPreformatted = struct {
         try jw.print("{s}", .{self.raw});
     }
 };
+
+pub const Notification = struct {
+    jsonrpc: []const u8 = "2.0",
+    method: []const u8,
+    params: JsonPreformatted,
+};
