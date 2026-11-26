@@ -23,6 +23,7 @@ Language server for GLSL (OpenGL Shading Language).
 - Inline hover documentation for all builtin and extension functions/variables
 - Support for `#include`
 - Formatter
+- Diagnostics for parser errors, published over LSP
 
 
 ### Screenshots
