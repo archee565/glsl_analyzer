@@ -500,6 +500,50 @@ pub const Parser = struct {
         return found;
     }
 
+    /// Look ahead past the current token, ignoring comments and preprocessor
+    /// directives. `count` of 1 returns the token directly after the current
+    /// token.
+    fn lookahead(self: *@This(), count: usize) Tag {
+        var tokenizer = self.tokenizer;
+        var tag: Tag = .eof;
+        for (0..count) |_| {
+            while (true) {
+                tag = tokenizer.next().tag;
+                if (tag != .comment and tag != .preprocessor) break;
+            }
+        }
+        return tag;
+    }
+
+    /// Attributes such as `[[dont_unroll]]` (GL_EXT_control_flow_attributes)
+    /// and `[[deprecated]]` are not represented in the parse tree; skip over
+    /// them so the declaration or statement they annotate can be parsed.
+    fn skipAttributes(self: *@This()) void {
+        while (self.at(.@"[") and self.lookahead(1) == .@"[") {
+            var depth: u32 = 0;
+            while (!self.eof()) {
+                const tag = self.peek();
+                self.advance();
+                switch (tag) {
+                    .@"[" => depth += 1,
+                    .@"]" => {
+                        depth -|= 1;
+                        if (depth == 0) break;
+                    },
+                    else => {},
+                }
+            }
+        }
+    }
+
+    /// Macros that expand to a storage qualifier (for example
+    /// `#define BUFFER readonly buffer`) are not expanded by the parser. An
+    /// unknown identifier followed by `IDENT {` is treated as such a qualifier
+    /// on an interface block instead of being parsed as a variable declaration.
+    fn atMacroQualifiedBlock(self: *@This()) bool {
+        return self.at(.identifier) and self.lookahead(1) == .identifier and self.lookahead(2) == .@"{";
+    }
+
     fn expect(self: *@This(), comptime expected: Tag) void {
         if (!self.eat(expected)) {
             self.emitError("expected " ++ @tagName(expected));
@@ -611,12 +655,14 @@ pub fn parseFile(p: *Parser) void {
     p.close(m, .file);
 }
 
-const external_declaration_first = TokenSet.initMany(&.{.@";"})
+const external_declaration_first = TokenSet.initMany(&.{ .@";", .@"[" })
     .unionWith(type_qualifier_first)
     .unionWith(type_specifier_first);
 
 fn externalDeclaration(p: *Parser) void {
     const m = p.open();
+
+    p.skipAttributes();
 
     if (p.eat(.@";")) return;
 
@@ -631,6 +677,8 @@ fn externalDeclaration(p: *Parser) void {
     }
 
     typeQualifier(p);
+
+    if (p.atMacroQualifiedBlock()) p.advance();
 
     const identifier_specifier = p.at(.identifier);
     if (p.atAny(type_specifier_first)) typeSpecifier(p);
@@ -761,6 +809,7 @@ fn block(p: *Parser) void {
 const statement_first = TokenSet.initMany(&.{
     .@";",
     .@"{",
+    .@"[",
     .keyword_do,
     .keyword_while,
     .keyword_for,
@@ -778,6 +827,8 @@ const statement_first = TokenSet.initMany(&.{
 
 fn statement(p: *Parser) void {
     const m = p.open();
+
+    p.skipAttributes();
 
     switch (p.peek()) {
         .@";" => return p.advance(),
@@ -1913,6 +1964,35 @@ test "parse field selector" {
         \\void main() {
         \\    foo.flag;
         \\}
+    );
+}
+
+test "parse control flow attributes" {
+    try expectParsesOkay(
+        \\#version 450
+        \\#extension GL_EXT_control_flow_attributes : enable
+        \\void main() {
+        \\    [[dont_unroll]]
+        \\    for (int i = 0; i < 4; i++) { }
+        \\}
+    );
+}
+
+test "parse attribute on external declaration" {
+    try expectParsesOkay(
+        \\#version 450
+        \\[[deprecated]]
+        \\void unused() { }
+    );
+}
+
+test "parse macro-qualified interface block" {
+    try expectParsesOkay(
+        \\#version 450
+        \\#define BUFFER readonly buffer
+        \\layout(set = 1, binding = 0, std430) BUFFER Data {
+        \\    float values[4];
+        \\};
     );
 }
 
