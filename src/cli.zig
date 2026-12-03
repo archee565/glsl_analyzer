@@ -10,6 +10,11 @@ pub const Arguments = struct {
     parse_file: ?[]const u8 = null,
     print_ast: bool = false,
     format_file: ?[]const u8 = null,
+    compile_file: ?[]const u8 = null,
+    include_paths: std.ArrayListUnmanaged([]const u8) = .{},
+    defines: std.ArrayListUnmanaged([]const u8) = .{},
+    target_env: ?[]const u8 = null,
+    entry_point: ?[]const u8 = null,
 
     pub const ChannelKind = union(enum) {
         stdio: void,
@@ -31,6 +36,11 @@ pub const Arguments = struct {
         \\     --format <PATH>      Print formatted file and exit.
         \\     --parse-file <PATH>  Parses the given file, prints diagnostics, then exits.
         \\     --print-ast          Prints the parse tree. Only valid with --parse-file.
+        \\     --compile-file <PATH>  Compiles the given shader, prints compiler diagnostics, then exits.
+        \\ -I, --include-path <PATH>  Add an include search path (repeatable).
+        \\ -D, --define <NAME[=VALUE]>  Define a preprocessor macro (repeatable).
+        \\     --target-env <ENV>   vulkan1.0|vulkan1.1|vulkan1.2|vulkan1.3|vulkan1.4|opengl4.5
+        \\     --entry-point <NAME> Entry point name for compilation (default: main).
         \\
         \\
         ;
@@ -63,7 +73,7 @@ pub const Arguments = struct {
         }
     };
 
-    pub fn parse(args: *std.process.ArgIterator) !Arguments {
+    pub fn parse(allocator: std.mem.Allocator, args: *std.process.ArgIterator) !Arguments {
         _ = args.skip();
 
         var parsed = Arguments{};
@@ -127,10 +137,40 @@ pub const Arguments = struct {
                 continue;
             }
 
+            if (isAny(option, &.{"--compile-file"})) {
+                parsed.compile_file = value_parser.get("PATH");
+                continue;
+            }
+
+            if (isAny(option, &.{ "--include-path", "-I" })) {
+                try parsed.include_paths.append(allocator, value_parser.get("PATH"));
+                continue;
+            }
+
+            if (isAny(option, &.{ "--define", "-D" })) {
+                try parsed.defines.append(allocator, value_parser.get("NAME[=VALUE]"));
+                continue;
+            }
+
+            if (isAny(option, &.{"--target-env"})) {
+                parsed.target_env = value_parser.get("ENV");
+                continue;
+            }
+
+            if (isAny(option, &.{"--entry-point"})) {
+                parsed.entry_point = value_parser.get("NAME");
+                continue;
+            }
+
             fail("unexpected argument '{s}'", .{arg});
         }
 
         return parsed;
+    }
+
+    pub fn deinit(self: *Arguments, allocator: std.mem.Allocator) void {
+        self.include_paths.deinit(allocator);
+        self.defines.deinit(allocator);
     }
 
     fn isAny(name: []const u8, expected: []const []const u8) bool {

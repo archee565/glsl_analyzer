@@ -12,6 +12,7 @@ const Workspace = @import("Workspace.zig");
 const cli = @import("cli.zig");
 const analysis = @import("analysis.zig");
 const parse = @import("parse.zig");
+const compile = @import("compile.zig");
 
 pub const std_options: std.Options = .{
     .log_level = .debug,
@@ -43,7 +44,8 @@ pub fn main() !u8 {
     var alloc_args = try std.process.argsWithAllocator(allocator);
     defer alloc_args.deinit();
 
-    const args = try cli.Arguments.parse(&alloc_args);
+    var args = try cli.Arguments.parse(allocator, &alloc_args);
+    defer args.deinit(allocator);
 
     if (args.dev_mode) |stderr_target| {
         if (enableDevelopmentMode(stderr_target)) {
@@ -126,6 +128,68 @@ pub fn main() !u8 {
         return 0;
     }
 
+    if (args.compile_file) |path| {
+        const source = std.fs.cwd().readFileAlloc(allocator, path, 1 << 30) catch |err| {
+            std.log.err("could not open '{s}': {s}", .{ path, @errorName(err) });
+            return err;
+        };
+        defer allocator.free(source);
+
+        const kind = compile.shaderKindForPath(path) orelse {
+            std.log.err("cannot determine shader stage from '{s}'", .{path});
+            return 1;
+        };
+
+        var compiler = (compile.Compiler.load(allocator) catch |err| {
+            std.log.err("failed to load libshaderc: {}", .{err});
+            return 1;
+        }) orelse {
+            std.log.err(
+                "libshaderc was not found. Install shaderc/libshaderc or set GLSL_ANALYZER_SHADERC_PATH.",
+                .{},
+            );
+            return 1;
+        };
+        defer compiler.deinit();
+
+        var settings = compile.Settings{
+            .includePaths = args.include_paths.items,
+            .defines = args.defines.items,
+            .targetEnv = args.target_env orelse "vulkan1.1",
+            .entryPoint = args.entry_point orelse "main",
+        };
+
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+
+        const output = compiler.compile(arena.allocator(), .{
+            .root_path = path,
+            .source = source,
+            .kind = kind,
+            .settings = &settings,
+        }) catch |err| {
+            std.log.err("failed to compile '{s}': {}", .{ path, err });
+            return 1;
+        };
+
+        var errors: usize = 0;
+        for (output.diagnostics) |diagnostic| {
+            try std.io.getStdErr().writer().print(
+                "{s}:{}:{}: {s}: {s}\n",
+                .{
+                    diagnostic.path,
+                    diagnostic.range.start.line + 1,
+                    diagnostic.range.start.character + 1,
+                    @tagName(diagnostic.severity),
+                    diagnostic.message,
+                },
+            );
+            if (diagnostic.severity == .@"error") errors += 1;
+        }
+
+        return if (errors > 0) 1 else 0;
+    }
+
     var channel: Channel = switch (args.channel) {
         .stdio => .{ .stdio = .{
             .stdout = std.io.getStdOut(),
@@ -153,6 +217,7 @@ pub fn main() !u8 {
         .allocator = allocator,
         .channel = &buffered_writer,
         .workspace = try Workspace.init(allocator),
+        .compile_manager = compile.Manager.init(allocator),
     };
     defer state.deinit();
 
@@ -231,6 +296,21 @@ fn logJsonError(err: []const u8, diagnostics: std.json.Diagnostics, bytes: []con
         err,
         std.zig.fmtEscapes(util.getJsonErrorContext(diagnostics, bytes)),
     });
+}
+
+fn appendUniqueDiagnostic(
+    diagnostics: *std.ArrayList(lsp.Diagnostic),
+    candidate: lsp.Diagnostic,
+) !void {
+    for (diagnostics.items) |diagnostic| {
+        if (diagnostic.range.start.line != candidate.range.start.line) continue;
+        if (diagnostic.range.start.character != candidate.range.start.character) continue;
+        if (diagnostic.range.end.line != candidate.range.end.line) continue;
+        if (diagnostic.range.end.character != candidate.range.end.character) continue;
+        if (!std.mem.eql(u8, diagnostic.message, candidate.message)) continue;
+        return;
+    }
+    try diagnostics.append(candidate);
 }
 
 const HeaderValues = struct {
@@ -316,8 +396,10 @@ const State = struct {
     initialized: bool = false,
     parent_pid: ?c_int = null,
     workspace: Workspace,
+    compile_manager: compile.Manager,
 
     pub fn deinit(self: *State) void {
+        self.compile_manager.deinit();
         self.workspace.deinit();
     }
 
@@ -408,35 +490,94 @@ const State = struct {
         try self.channel.flush();
     }
 
-    pub fn publishDiagnostics(self: *State, document: *Workspace.Document) !void {
-        const parsed = try document.parseTree();
-        const source = document.source();
+    fn publishPathDiagnostics(self: *State, path: []const u8) !void {
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
 
-        const diagnostics = try self.allocator.alloc(lsp.Diagnostic, parsed.diagnostics.len);
-        defer self.allocator.free(diagnostics);
+        var diagnostics = std.ArrayList(lsp.Diagnostic).init(allocator);
 
-        for (parsed.diagnostics, diagnostics) |parse_diagnostic, *diagnostic| {
-            diagnostic.* = .{
-                .range = .{
-                    .start = parse_diagnostic.position(source),
-                    .end = util.positionFromUtf8(source, parse_diagnostic.span.end),
-                },
-                .message = parse_diagnostic.message,
-            };
+        const compile_diagnostics = self.compile_manager.diagnosticsFor(path, allocator) catch |err| blk: {
+            std.log.warn("failed to collect compile diagnostics for {s}: {}", .{ path, err });
+            break :blk &[_]lsp.Diagnostic{};
+        };
+        for (compile_diagnostics) |diagnostic| {
+            try appendUniqueDiagnostic(&diagnostics, diagnostic);
         }
 
+        if (self.workspace.getDocumentByPath(path)) |document| {
+            const parsed = document.parseTree() catch null;
+            if (parsed) |tree| {
+                const source = document.source();
+                for (tree.diagnostics) |parse_diagnostic| {
+                    try appendUniqueDiagnostic(&diagnostics, .{
+                        .range = .{
+                            .start = parse_diagnostic.position(source),
+                            .end = util.positionFromUtf8(source, parse_diagnostic.span.end),
+                        },
+                        .message = parse_diagnostic.message,
+                    });
+                }
+            }
+        }
+
+        const uri = try util.uriFromPath(allocator, path);
+        const version = if (self.workspace.getDocumentByPath(path)) |document| document.version else null;
+
         try self.sendNotification("textDocument/publishDiagnostics", lsp.PublishDiagnosticsParams{
-            .uri = document.uri,
-            .version = document.version,
-            .diagnostics = diagnostics,
+            .uri = uri,
+            .version = version,
+            .diagnostics = diagnostics.items,
         });
     }
 
-    /// A failure to publish diagnostics must never take the server down.
-    fn publishDiagnosticsSafe(self: *State, document: *Workspace.Document) void {
-        self.publishDiagnostics(document) catch |err| {
-            std.log.warn("failed to publish diagnostics: {}", .{err});
+    /// Refresh parse and compiler diagnostics for a document and every shader
+    /// that includes it.
+    fn refreshDiagnosticsSafe(self: *State, document: *Workspace.Document) void {
+        self.refreshDiagnostics(document) catch |err| {
+            std.log.warn("failed to refresh diagnostics: {}", .{err});
         };
+    }
+
+    fn refreshDiagnostics(self: *State, document: *Workspace.Document) !void {
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+
+        var affected = std.StringHashMap(void).init(allocator);
+        try affected.put(try allocator.dupe(u8, document.path), {});
+
+        var roots = std.ArrayList([]const u8).init(allocator);
+        if (compile.shaderKindForPath(document.path) != null) {
+            try roots.append(try allocator.dupe(u8, document.path));
+        }
+        try self.compile_manager.collectRootsIncluding(document.path, &roots, allocator);
+
+        var seen = std.StringHashMap(void).init(allocator);
+        for (roots.items) |root_path| {
+            if (seen.contains(root_path)) continue;
+            try seen.put(root_path, {});
+
+            const root_document = self.workspace.getDocumentByPath(root_path) orelse continue;
+            const result = self.compile_manager.recompile(
+                &self.workspace,
+                root_document,
+                allocator,
+            ) catch |err| {
+                std.log.warn("failed to compile {s}: {}", .{ root_path, err });
+                continue;
+            };
+
+            for (result.old_paths) |path| try affected.put(try allocator.dupe(u8, path), {});
+            for (result.new_paths) |path| try affected.put(try allocator.dupe(u8, path), {});
+        }
+
+        var paths = affected.keyIterator();
+        while (paths.next()) |path| {
+            self.publishPathDiagnostics(path.*) catch |err| {
+                std.log.warn("failed to publish diagnostics for {s}: {}", .{ path.*, err });
+            };
+        }
     }
 
     fn clearDiagnostics(self: *State, uri: []const u8) void {
@@ -511,6 +652,8 @@ pub const Dispatch = struct {
 
     pub const InitializeParams = struct {
         processId: ?c_int = null,
+        rootUri: ?[]const u8 = null,
+        initializationOptions: ?std.json.Value = null,
         clientInfo: ?struct {
             name: []const u8,
             version: ?[]const u8 = null,
@@ -528,6 +671,32 @@ pub const Dispatch = struct {
 
         const params = try parseParams(InitializeParams, state, request);
         defer params.deinit();
+
+        var settings = compile.Settings{};
+        if (params.value.initializationOptions) |options| {
+            settings = std.json.parseFromValueLeaky(
+                compile.Settings,
+                state.allocator,
+                options,
+                .{ .ignore_unknown_fields = true },
+            ) catch |err| blk: {
+                std.log.warn("invalid initializationOptions: {}", .{err});
+                break :blk compile.Settings{};
+            };
+        }
+
+        var workspace_root: ?[]const u8 = null;
+        if (params.value.rootUri) |uri| {
+            workspace_root = util.pathFromUri(state.allocator, uri) catch null;
+        }
+        std.log.debug("compile settings: enabled={} include_paths={} defines={} target={s} entry={s}", .{
+            settings.enabled,
+            settings.includePaths.len,
+            settings.defines.len,
+            settings.targetEnv,
+            settings.entryPoint,
+        });
+        state.compile_manager.configure(settings, workspace_root);
 
         try state.success(request.id, .{
             .capabilities = .{
@@ -582,7 +751,7 @@ pub const Dispatch = struct {
         const file = try state.workspace.getOrCreateDocument(document.versioned());
         try file.replaceAll(document.text);
 
-        state.publishDiagnosticsSafe(file);
+        state.refreshDiagnosticsSafe(file);
 
         return;
     }
@@ -594,8 +763,29 @@ pub const Dispatch = struct {
     pub fn @"textDocument/didClose"(state: *State, request: *Request) !void {
         const params = try parseParams(DidCloseParams, state, request);
         defer params.deinit();
-        std.log.debug("closed: {s}", .{params.value.textDocument.uri});
-        state.clearDiagnostics(params.value.textDocument.uri);
+
+        const uri = params.value.textDocument.uri;
+        std.log.debug("closed: {s}", .{uri});
+
+        var arena = std.heap.ArenaAllocator.init(state.allocator);
+        defer arena.deinit();
+        const allocator = arena.allocator();
+
+        if (util.pathFromUri(allocator, uri)) |closed_path| {
+            const old_paths = state.compile_manager.remove(closed_path, allocator) catch |err| blk: {
+                std.log.warn("failed to remove compiled shader {s}: {}", .{ closed_path, err });
+                break :blk &[_][]const u8{};
+            };
+
+            for (old_paths) |affected_path| {
+                if (std.mem.eql(u8, affected_path, closed_path)) continue;
+                state.publishPathDiagnostics(affected_path) catch |err| {
+                    std.log.warn("failed to publish diagnostics for {s}: {}", .{ affected_path, err });
+                };
+            }
+        } else |_| {}
+
+        state.clearDiagnostics(uri);
         return;
     }
 
@@ -614,7 +804,7 @@ pub const Dispatch = struct {
         });
 
         if (try state.workspace.getDocument(params.value.textDocument)) |file| {
-            state.publishDiagnosticsSafe(file);
+            state.refreshDiagnosticsSafe(file);
         }
 
         return;
@@ -642,7 +832,7 @@ pub const Dispatch = struct {
 
         file.version = params.value.textDocument.version;
 
-        state.publishDiagnosticsSafe(file);
+        state.refreshDiagnosticsSafe(file);
     }
 
     pub const CompletionParams = struct {

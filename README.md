@@ -24,6 +24,7 @@ Language server for GLSL (OpenGL Shading Language).
 - Support for `#include`
 - Formatter
 - Diagnostics for parser errors, published over LSP
+- Compiler diagnostics from `glslang` via `libshaderc` (loaded at runtime), with include resolution
 
 
 ### Screenshots
@@ -73,6 +74,30 @@ However, you can configure it to use a specific port (TCP) using the following c
 
 ```sh
 glsl_analyzer --port <PORT>
+```
+
+### Compiler diagnostics
+
+Compiler diagnostics use `libshaderc`, the library behind `glslc`. The library is loaded at runtime; if it is not available, the server still publishes parser diagnostics. Install `libshaderc`/`shaderc` for your platform, or set `GLSL_ANALYZER_SHADERC_PATH` to the library path.
+
+Configure include paths and compilation options through LSP initialization options:
+
+```json
+{
+  "includePaths": ["src/shaders"],
+  "defines": ["COMP_06"],
+  "targetEnv": "vulkan1.1",
+  "entryPoint": "main",
+  "suppressWarnings": true
+}
+```
+
+Quoted includes resolve relative to the including file, then the configured include paths. Angle includes use the include paths and the workspace root. Each include is expanded once per shader.
+
+For command-line testing, use `--compile-file`:
+
+```sh
+glsl_analyzer --compile-file shader.frag -I src/shaders
 ```
 
 ### Neovim

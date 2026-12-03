@@ -42,8 +42,8 @@ pub fn build(b: *std.Build) !void {
     // Release
     {
         const target_triples = [_][]const u8{
-            "x86_64-linux-musl",
-            "aarch64-linux-musl",
+            "x86_64-linux-gnu",
+            "aarch64-linux-gnu",
             "x86_64-macos",
             "aarch64-macos",
             "x86_64-windows",

@@ -49,6 +49,10 @@ pub fn getDocument(self: *Workspace, document: lsp.TextDocumentIdentifier) !?*Do
     return self.documents.get(path);
 }
 
+pub fn getDocumentByPath(self: *Workspace, path: []const u8) ?*Document {
+    return self.documents.get(path);
+}
+
 pub fn getOrCreateDocument(
     self: *Workspace,
     document: lsp.VersionedTextDocumentIdentifier,
