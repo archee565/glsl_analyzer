@@ -21,6 +21,39 @@ pub const Settings = struct {
     targetEnv: []const u8 = "vulkan1.1",
     entryPoint: []const u8 = "main",
     suppressWarnings: bool = true,
+
+    pub fn dupe(self: Settings, allocator: std.mem.Allocator) !Settings {
+        const include_paths = try allocator.dupe([]const u8, self.includePaths);
+        errdefer allocator.free(include_paths);
+        for (include_paths) |*path| {
+            path.* = try allocator.dupe(u8, path.*);
+        }
+
+        const defines = try allocator.dupe([]const u8, self.defines);
+        errdefer allocator.free(defines);
+        for (defines) |*define| {
+            define.* = try allocator.dupe(u8, define.*);
+        }
+
+        return .{
+            .enabled = self.enabled,
+            .includePaths = include_paths,
+            .defines = defines,
+            .targetEnv = try allocator.dupe(u8, self.targetEnv),
+            .entryPoint = try allocator.dupe(u8, self.entryPoint),
+            .suppressWarnings = self.suppressWarnings,
+        };
+    }
+
+    pub fn deinit(self: *Settings, allocator: std.mem.Allocator) void {
+        for (self.includePaths) |path| allocator.free(path);
+        allocator.free(self.includePaths);
+        for (self.defines) |define| allocator.free(define);
+        allocator.free(self.defines);
+        allocator.free(self.targetEnv);
+        allocator.free(self.entryPoint);
+        self.* = .{};
+    }
 };
 
 pub const Severity = enum {
@@ -860,6 +893,7 @@ fn quotedIdentifier(message: []const u8) ?[]const u8 {
 pub const Manager = struct {
     allocator: std.mem.Allocator,
     settings: Settings = .{},
+    settings_owned: bool = false,
     compiler: ?Compiler = null,
     roots: std.StringHashMapUnmanaged(Root) = .{},
     workspace_root: ?[]const u8 = null,
@@ -878,14 +912,19 @@ pub const Manager = struct {
 
         if (self.compiler) |*compiler| compiler.deinit();
         if (self.workspace_root) |root| self.allocator.free(root);
+        if (self.settings_owned) self.settings.deinit(self.allocator);
     }
 
     pub fn configure(
         self: *Manager,
         settings: Settings,
         workspace_root: ?[]const u8,
-    ) void {
-        self.settings = settings;
+    ) !void {
+        const owned_settings = try settings.dupe(self.allocator);
+
+        if (self.settings_owned) self.settings.deinit(self.allocator);
+        self.settings = owned_settings;
+        self.settings_owned = true;
 
         if (self.workspace_root) |root| self.allocator.free(root);
         self.workspace_root = workspace_root;
@@ -992,6 +1031,12 @@ pub const Manager = struct {
         try self.roots.put(self.allocator, key, .{
             .arena = arena,
             .output = output,
+        });
+
+        std.log.debug("compiled {s}: {d} diagnostics, {d} includes", .{
+            document.path,
+            output.diagnostics.len,
+            output.includes.len,
         });
 
         var new_paths = std.ArrayList([]const u8).init(allocator);

@@ -505,6 +505,8 @@ const State = struct {
             try appendUniqueDiagnostic(&diagnostics, diagnostic);
         }
 
+        std.log.debug("publishing {d} diagnostics for {s}", .{ diagnostics.items.len, path });
+
         if (self.workspace.getDocumentByPath(path)) |document| {
             const parsed = document.parseTree() catch null;
             if (parsed) |tree| {
@@ -696,7 +698,10 @@ pub const Dispatch = struct {
             settings.targetEnv,
             settings.entryPoint,
         });
-        state.compile_manager.configure(settings, workspace_root);
+        state.compile_manager.configure(settings, workspace_root) catch |err| {
+            std.log.warn("failed to configure compiler diagnostics: {}", .{err});
+            if (workspace_root) |root| state.allocator.free(root);
+        };
 
         try state.success(request.id, .{
             .capabilities = .{
